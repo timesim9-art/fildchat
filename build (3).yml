@@ -1,0 +1,685 @@
+name: Build FildChat APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_TAG: b6000
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK and CMake
+        run: sdkmanager --install "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' << 'FILDEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.fildchat.app"
+              compileSdk = 34
+              ndkVersion = "26.3.11579264"
+
+              defaultConfig {
+                  applicationId = "com.fildchat.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+                  versionCode = run
+                  versionName = "1.0." + run
+                  ndk { abiFilters += "arm64-v8a" }
+                  externalNativeBuild {
+                      cmake {
+                          arguments += listOf("-DANDROID_STL=c++_shared")
+                          cppFlags += "-std=c++17"
+                      }
+                  }
+              }
+
+              signingConfigs {
+                  create("fild") {
+                      storeFile = file(rootDir.path + "/fildchat.p12")
+                      storePassword = "fildchat123"
+                      keyAlias = "fildchat"
+                      keyPassword = "fildchat123"
+                      storeType = "pkcs12"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("fild")
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path = file("src/main/cpp/CMakeLists.txt")
+                      version = "3.22.1"
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          FILDEOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' << 'FILDEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="FildChat"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@style/AppTheme"
+                  android:allowBackup="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FILDEOF
+          mkdir -p 'app/src/main/cpp'
+          cat > 'app/src/main/cpp/CMakeLists.txt' << 'FILDEOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(fildchat)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+          set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+
+          add_subdirectory(llama.cpp ${CMAKE_CURRENT_BINARY_DIR}/llama.cpp)
+
+          add_library(fildchat SHARED native-lib.cpp)
+          target_link_libraries(fildchat llama android log)
+          FILDEOF
+          mkdir -p 'app/src/main/cpp'
+          cat > 'app/src/main/cpp/native-lib.cpp' << 'FILDEOF'
+          #include <jni.h>
+          #include <android/log.h>
+          #include <atomic>
+          #include <string>
+          #include <vector>
+          #include "llama.h"
+
+          static llama_model *g_model = nullptr;
+          static llama_context *g_ctx = nullptr;
+          static const llama_vocab *g_vocab = nullptr;
+          static llama_sampler *g_smpl = nullptr;
+          static int g_nctx = 2048;
+          static std::atomic<bool> g_stop{false};
+
+          // Length of the longest prefix of s that ends on a complete UTF-8 character.
+          static size_t complete_utf8_len(const std::string &s) {
+              size_t n = s.size();
+              size_t i = n;
+              int back = 0;
+              while (i > 0 && back < 4) {
+                  i--;
+                  back++;
+                  unsigned char c = (unsigned char) s[i];
+                  if ((c & 0xC0) != 0x80) {
+                      int need = c < 0x80 ? 1 : ((c >> 5) == 6 ? 2 : ((c >> 4) == 14 ? 3 : ((c >> 3) == 30 ? 4 : 1)));
+                      return back >= need ? n : i;
+                  }
+              }
+              return n;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_fildchat_app_Llm_load(JNIEnv *env, jobject, jstring path, jint threads, jint nctx) {
+              const char *p = env->GetStringUTFChars(path, nullptr);
+              llama_backend_init();
+              llama_model_params mp = llama_model_default_params();
+              g_model = llama_model_load_from_file(p, mp);
+              env->ReleaseStringUTFChars(path, p);
+              if (!g_model) return JNI_FALSE;
+              g_vocab = llama_model_get_vocab(g_model);
+
+              llama_context_params cp = llama_context_default_params();
+              cp.n_ctx = nctx;
+              cp.n_batch = nctx;
+              cp.n_threads = threads;
+              cp.n_threads_batch = threads;
+              g_ctx = llama_init_from_model(g_model, cp);
+              if (!g_ctx) return JNI_FALSE;
+              g_nctx = nctx;
+
+              g_smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+              llama_sampler_chain_add(g_smpl, llama_sampler_init_top_k(40));
+              llama_sampler_chain_add(g_smpl, llama_sampler_init_top_p(0.9f, 1));
+              llama_sampler_chain_add(g_smpl, llama_sampler_init_temp(0.7f));
+              llama_sampler_chain_add(g_smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+              return JNI_TRUE;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_fildchat_app_Llm_stop(JNIEnv *, jobject) {
+              g_stop = true;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL
+          Java_com_fildchat_app_Llm_generate(JNIEnv *env, jobject, jobjectArray msgs, jint maxTokens, jobject cb) {
+              if (!g_ctx) return -1;
+              g_stop = false;
+
+              // msgs = [role0, text0, role1, text1, ...] as UTF-8 byte arrays
+              jsize n = env->GetArrayLength(msgs);
+              std::vector<std::string> store;
+              for (jsize i = 0; i < n; i++) {
+                  jbyteArray a = (jbyteArray) env->GetObjectArrayElement(msgs, i);
+                  jsize len = env->GetArrayLength(a);
+                  std::string s((size_t) len, '\0');
+                  env->GetByteArrayRegion(a, 0, len, (jbyte *) &s[0]);
+                  env->DeleteLocalRef(a);
+                  store.push_back(s);
+              }
+              std::vector<llama_chat_message> chat;
+              for (jsize i = 0; i + 1 < n; i += 2) {
+                  llama_chat_message m;
+                  m.role = store[i].c_str();
+                  m.content = store[i + 1].c_str();
+                  chat.push_back(m);
+              }
+
+              const char *tmpl = llama_model_chat_template(g_model, nullptr);
+              if (!tmpl) tmpl = "chatml";
+              std::vector<char> buf(16384);
+              int32_t r = llama_chat_apply_template(tmpl, chat.data(), chat.size(), true, buf.data(), (int32_t) buf.size());
+              if (r > (int32_t) buf.size()) {
+                  buf.resize((size_t) r);
+                  r = llama_chat_apply_template(tmpl, chat.data(), chat.size(), true, buf.data(), (int32_t) buf.size());
+              }
+              if (r < 0) return -3;
+              std::string prompt(buf.data(), (size_t) r);
+
+              int nt = -llama_tokenize(g_vocab, prompt.c_str(), (int32_t) prompt.size(), nullptr, 0, true, true);
+              if (nt <= 0) return -3;
+              std::vector<llama_token> toks((size_t) nt);
+              if (llama_tokenize(g_vocab, prompt.c_str(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true) < 0)
+                  return -3;
+              if (nt >= g_nctx - 16) return -2;
+
+              llama_memory_clear(llama_get_memory(g_ctx), true);
+              llama_sampler_reset(g_smpl);
+
+              jclass cbc = env->GetObjectClass(cb);
+              jmethodID mid = env->GetMethodID(cbc, "onToken", "([B)V");
+              auto emit = [&](const std::string &s) {
+                  jbyteArray arr = env->NewByteArray((jsize) s.size());
+                  env->SetByteArrayRegion(arr, 0, (jsize) s.size(), (const jbyte *) s.data());
+                  env->CallVoidMethod(cb, mid, arr);
+                  env->DeleteLocalRef(arr);
+              };
+
+              llama_batch batch = llama_batch_get_one(toks.data(), (int32_t) toks.size());
+              llama_token tok = 0;
+              int gen = 0;
+              int pos = (int) toks.size();
+              int rc = 0;
+              std::string pending;
+
+              while (gen < maxTokens && pos < g_nctx && !g_stop.load()) {
+                  if (llama_decode(g_ctx, batch) != 0) { rc = -4; break; }
+                  tok = llama_sampler_sample(g_smpl, g_ctx, -1);
+                  if (llama_vocab_is_eog(g_vocab, tok)) break;
+                  char piece[256];
+                  int pn = llama_token_to_piece(g_vocab, tok, piece, sizeof(piece), 0, false);
+                  if (pn > 0) {
+                      pending.append(piece, (size_t) pn);
+                      size_t k = complete_utf8_len(pending);
+                      if (k > 0) {
+                          emit(pending.substr(0, k));
+                          pending.erase(0, k);
+                      }
+                  }
+                  batch = llama_batch_get_one(&tok, 1);
+                  gen++;
+                  pos++;
+              }
+              if (!pending.empty()) emit(pending);
+              return rc < 0 ? rc : gen;
+          }
+          FILDEOF
+          mkdir -p 'app/src/main/java/com/fildchat/app'
+          cat > 'app/src/main/java/com/fildchat/app/Llm.kt' << 'FILDEOF'
+          package com.fildchat.app
+
+          fun interface TokenCallback {
+              fun onToken(bytes: ByteArray)
+          }
+
+          object Llm {
+              init {
+                  System.loadLibrary("fildchat")
+              }
+
+              external fun load(path: String, threads: Int, ctx: Int): Boolean
+              external fun generate(msgs: Array<ByteArray>, maxTokens: Int, cb: TokenCallback): Int
+              external fun stop()
+          }
+          FILDEOF
+          mkdir -p 'app/src/main/java/com/fildchat/app'
+          cat > 'app/src/main/java/com/fildchat/app/MainActivity.kt' << 'FILDEOF'
+          package com.fildchat.app
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.IOException
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  // Чтобы взять модель побольше (умнее, но медленнее), замени ссылку на 3B:
+                  // https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+                  const val MODEL_URL =
+                      "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+                  const val SYSTEM = "Тебя зовут FildChat. Ты мой личный ассистент. Отвечай кратко и по-русски."
+                  const val CTX = 4096
+                  const val KEEP = 12
+              }
+
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var status: TextView
+              private lateinit var chat: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var input: EditText
+              private lateinit var send: Button
+              private val roles = ArrayList<String>()
+              private val texts = ArrayList<String>()
+              @Volatile private var ready = false
+              @Volatile private var busy = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  status = findViewById(R.id.status)
+                  chat = findViewById(R.id.chat)
+                  scroll = findViewById(R.id.scroll)
+                  input = findViewById(R.id.input)
+                  send = findViewById(R.id.send)
+                  loadHistory()
+                  send.setOnClickListener { onSend() }
+                  Thread { start() }.start()
+              }
+
+              private fun setStatus(s: String) {
+                  runOnUiThread { status.text = s }
+              }
+
+              private fun scrollDown() {
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              // ---------- история ----------
+
+              private fun loadHistory() {
+                  try {
+                      val f = File(filesDir, "history.json")
+                      if (!f.exists()) return
+                      val arr = JSONArray(f.readText())
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          roles.add(o.getString("r"))
+                          texts.add(o.getString("t"))
+                      }
+                      val sb = StringBuilder()
+                      for (i in roles.indices) {
+                          sb.append(if (roles[i] == "user") "Ты: " else "FildChat: ")
+                          sb.append(texts[i]).append("\n\n")
+                      }
+                      chat.text = sb.toString()
+                      scrollDown()
+                  } catch (e: Exception) {
+                      roles.clear()
+                      texts.clear()
+                  }
+              }
+
+              private fun saveHistory() {
+                  try {
+                      val arr = JSONArray()
+                      for (i in roles.indices) {
+                          arr.put(JSONObject().put("r", roles[i]).put("t", texts[i]))
+                      }
+                      File(filesDir, "history.json").writeText(arr.toString())
+                  } catch (e: Exception) {
+                  }
+              }
+
+              // ---------- чат ----------
+
+              private fun onSend() {
+                  if (busy) {
+                      Llm.stop()
+                      return
+                  }
+                  if (!ready) return
+                  val t = input.text.toString().trim()
+                  if (t.isEmpty()) return
+                  input.setText("")
+                  if (t == "/reset") {
+                      roles.clear()
+                      texts.clear()
+                      saveHistory()
+                      chat.text = ""
+                      return
+                  }
+                  roles.add("user")
+                  texts.add(t)
+                  chat.append("Ты: " + t + "\n\nFildChat: ")
+                  scrollDown()
+                  busy = true
+                  send.text = "Стоп"
+                  Thread { generate() }.start()
+              }
+
+              private fun generate() {
+                  var from = maxOf(0, roles.size - KEEP)
+                  if (from < roles.size && roles[from] == "assistant") from++
+                  val msgs = ArrayList<ByteArray>()
+                  msgs.add("system".toByteArray(Charsets.UTF_8))
+                  msgs.add(SYSTEM.toByteArray(Charsets.UTF_8))
+                  for (i in from until roles.size) {
+                      msgs.add(roles[i].toByteArray(Charsets.UTF_8))
+                      msgs.add(texts[i].toByteArray(Charsets.UTF_8))
+                  }
+                  val sb = StringBuilder()
+                  val r = Llm.generate(msgs.toTypedArray(), 512, object : TokenCallback {
+                      override fun onToken(bytes: ByteArray) {
+                          val s = String(bytes, Charsets.UTF_8)
+                          sb.append(s)
+                          ui.post {
+                              chat.append(s)
+                              scrollDown()
+                          }
+                      }
+                  })
+                  ui.post {
+                      if (r < 0) {
+                          chat.append("[ошибка " + r + ". Напиши /reset и попробуй снова]\n\n")
+                          roles.removeAt(roles.size - 1)
+                          texts.removeAt(texts.size - 1)
+                      } else {
+                          chat.append("\n\n")
+                          roles.add("assistant")
+                          texts.add(sb.toString().trim())
+                      }
+                      saveHistory()
+                      busy = false
+                      send.text = "Отправить"
+                      scrollDown()
+                  }
+              }
+
+              // ---------- запуск и скачивание модели ----------
+
+              private fun start() {
+                  val model = File(filesDir, "model.gguf")
+                  if (!model.exists()) {
+                      runOnUiThread { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                      var ok = false
+                      var tries = 0
+                      while (!ok && tries < 8) {
+                          ok = try {
+                              download()
+                          } catch (e: IOException) {
+                              setStatus("Нет сети, повтор через 5 секунд…")
+                              false
+                          }
+                          if (!ok) {
+                              tries++
+                              Thread.sleep(5000)
+                          }
+                      }
+                      runOnUiThread { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                      if (!ok) {
+                          setStatus("Не удалось скачать модель. Перезапусти приложение.")
+                          return
+                      }
+                  }
+                  setStatus("Загрузка модели…")
+                  val threads = maxOf(2, Runtime.getRuntime().availableProcessors() / 2)
+                  if (Llm.load(model.absolutePath, threads, CTX)) {
+                      ready = true
+                      setStatus("FildChat готов")
+                      runOnUiThread { send.isEnabled = true }
+                  } else {
+                      model.delete()
+                      setStatus("Файл модели повреждён. Перезапусти приложение, она скачается заново.")
+                  }
+              }
+
+              private fun download(): Boolean {
+                  val part = File(filesDir, "model.gguf.part")
+                  val have = if (part.exists()) part.length() else 0L
+                  val c = URL(MODEL_URL).openConnection() as HttpURLConnection
+                  c.connectTimeout = 20000
+                  c.readTimeout = 30000
+                  if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-")
+                  c.connect()
+                  val code = c.responseCode
+                  if (code == 416) {
+                      return part.renameTo(File(filesDir, "model.gguf"))
+                  }
+                  if (code != 200 && code != 206) {
+                      setStatus("Ошибка скачивания: " + code)
+                      return false
+                  }
+                  val append = code == 206
+                  var done = if (append) have else 0L
+                  val total = done + c.contentLengthLong
+                  var last = 0L
+                  c.inputStream.use { inp ->
+                      FileOutputStream(part, append).use { out ->
+                          val buf = ByteArray(65536)
+                          while (true) {
+                              val n = inp.read(buf)
+                              if (n < 0) break
+                              out.write(buf, 0, n)
+                              done += n
+                              val now = System.currentTimeMillis()
+                              if (now - last > 500) {
+                                  last = now
+                                  setStatus("Скачивание модели: " + (done / 1048576) + " из " + (total / 1048576) + " МБ. Не закрывай приложение.")
+                              }
+                          }
+                      }
+                  }
+                  if (done < total) return false
+                  return part.renameTo(File(filesDir, "model.gguf"))
+              }
+          }
+          FILDEOF
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_fg.xml' << 'FILDEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M30,34 h48 a6,6 0 0 1 6,6 v28 a6,6 0 0 1 -6,6 h-30 l-12,10 v-10 h-6 a6,6 0 0 1 -6,-6 v-28 a6,6 0 0 1 6,-6 z" />
+          </vector>
+          FILDEOF
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/activity_main.xml' << 'FILDEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <TextView
+                  android:id="@+id/status"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="FildChat"
+                  android:textSize="13sp" />
+
+              <ScrollView
+                  android:id="@+id/scroll"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:paddingTop="8dp">
+
+                  <TextView
+                      android:id="@+id/chat"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textIsSelectable="true"
+                      android:textSize="16sp" />
+              </ScrollView>
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal">
+
+                  <EditText
+                      android:id="@+id/input"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:hint="Сообщение"
+                      android:inputType="textMultiLine|textCapSentences"
+                      android:maxLines="4" />
+
+                  <Button
+                      android:id="@+id/send"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:enabled="false"
+                      android:text="Отправить" />
+              </LinearLayout>
+          </LinearLayout>
+          FILDEOF
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' << 'FILDEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          FILDEOF
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/themes.xml' << 'FILDEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar" />
+              <color name="ic_bg">#6B4EFF</color>
+          </resources>
+          FILDEOF
+          mkdir -p '.'
+          cat > 'build.gradle.kts' << 'FILDEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          FILDEOF
+          mkdir -p '.'
+          cat > 'gradle.properties' << 'FILDEOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=false
+          kotlin.code.style=official
+          FILDEOF
+          mkdir -p '.'
+          cat > 'settings.gradle.kts' << 'FILDEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FildChat"
+          include(":app")
+          FILDEOF
+          echo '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' | base64 -d > fildchat.p12
+
+      - name: Get llama.cpp
+        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp app/src/main/cpp/llama.cpp
+
+      - name: Build APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk FildChat.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: FildChat build ${{ github.run_number }}
+          files: FildChat.apk
